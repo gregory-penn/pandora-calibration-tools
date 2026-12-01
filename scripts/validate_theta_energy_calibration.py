@@ -59,7 +59,6 @@ def _median_with_error(values):
     error of a median for a Gaussian of width sigma, with sigma taken as half the 16-84 % quantile width
     so that tails do not inflate it.
     See https://en.wikipedia.org/wiki/Median#Sampling_distribution for info.
-    TODO: Just copy whatever Rose did for the paper.
     """
     s = sorted(values)
     median = _quantile(s, 0.5)
