@@ -36,7 +36,8 @@ This repository provides the scripts and documentation for:
 1. Photon/ECAL EM theta-energy calibration.
 2. Branch-summed hadronic theta-energy calibration using ECAL+HCAL on the Pandora HAD scale.
 3. DDMarlinPandora steering payload generation (v2.11 only).
-4. Closure and shower-profile diagnostic plots.
+4. Closure, linearity and shower-profile diagnostic plots.
+5. Energy-resolution curves with the tables applied.
 
 The matching runtime code lives in the repositories listed above. In particular:
 
@@ -48,7 +49,8 @@ The matching runtime code lives in the repositories listed above. In particular:
 
 - `scripts/make_ecal_theta_energy_calibration.py`: build photon/ECAL EM calibration tables.
 - `scripts/make_hcal_theta_energy_calibration.py`: build hadronic calibration tables.
-- `scripts/validate_theta_energy_calibration.py`: closure plots and summaries.
+- `scripts/validate_theta_energy_calibration.py`: closure plots and summaries, and the linearity test (median response versus true energy).
+- `scripts/resolution_theta_energy_calibration.py`: energy resolution (sigma68) versus true energy with a table applied, and its fit.
 - `scripts/build_theta_energy_steering_payload.py`: convert calibration tables to `DDMarlinPandora.Parameters` payloads (v2.11 only; v3+ reads the table JSON directly).
 - `scripts/plot_shower_profile_diagnostics.py`: plot `showerProfileStart` and `showerProfileDiscrepancy` diagnostics.
 - `scripts/calibration_lib.py`: shared utilities.
@@ -61,7 +63,7 @@ The matching runtime code lives in the repositories listed above. In particular:
 - MAIA software environment: `v3+` (EDM4hep reco files) or `v2.11` (LCIO reco files).
 - Python 3.8+.
 - `podio` (EDM4hep input, v3+) or `pyLCIO` (LCIO input, v2.11) for calibration-table production.
-- `matplotlib` for `plot_shower_profile_diagnostics.py`.
+- `matplotlib` for `plot_shower_profile_diagnostics.py`; PyROOT for the plots of the validation and resolution scripts.
 - Reco inputs (`.edm4hep.root` or `.slcio`) for `photonGun_E_0_50` and `neutronGun_E_0_50`.
 - Writable output directory, normally `calib/`.
 
@@ -80,6 +82,14 @@ The cluster quantities are the same in both formats: k4GaudiPandora's `DDPfoCrea
 fill the cluster subdetector energies with the summed calorimeter-hit energy per subdetector (ECAL index `0`,
 HCAL index `1`), and both write the clusters to `PandoraClusters`. The input format and MC collection that were
 used are recorded in each table's `metadata` (`input_format`, `mc_collection`).
+
+EDM4hep files are read one at a time, each with its own podio reader, and only the requested collections that
+the file contains are read. Files with different collection sets can therefore be mixed in one input list, e.g.
+reco files written with and without MAIAConfig `--dropHits` (a single podio reader over such files crashes).
+
+Truth selection: the primary is the highest-energy generator-status-1 particle with one of the given PDG IDs and
+`|eta| < --eta-max`. The default `--eta-max 2.436` corresponds to 10.03 deg; for samples generated down to exactly
+10 deg use `--eta-max 2.45`, or the first degree is lost.
 
 ## Set Up (v3+, Gaudi)
 
@@ -291,6 +301,64 @@ Do not treat these as universal detector constants. If the steering changes, upd
 
 Software compensation must be off in the reconstruction where the hadronic table is applied. The hadronic table plugin runs after `SoftwareCompensation` in the hadronic correction chain, and the table is trained on energies without software compensation (the scripts compute the energy from the subdetector sums and the flat constants only). In v3+, MAIAConfig turns it off (`MaxClusterEnergyToApplySoftComp = 0`) whenever a hadronic table is given.
 
+`CleanCluster` must be off as well. The `SoftwareCompensation` plugin runs this step on every cluster, whatever
+`MaxClusterEnergyToApplySoftComp` is: for ECAL hits holding more energy than the adjacent layers, it lowers the
+cluster's hadronic energy, but not the hits or the subdetector energies the scripts train on. Pandora then looks
+the hadronic table up at a lower energy than the one it was trained at. Turn it off by setting
+`MinCleanHitEnergy` above any hit energy: pass `--PandoraPFANew.MinCleanHitEnergy 1e9` to `k4run`, or add
+`"MinCleanHitEnergy": 1e9` to the hadronic entry of `CALIBRATED_PANDORA_CONSTANTS` in
+`MAIAConfig/Common/pandora_calibration.py`.
+
+### Fraction cuts
+
+`--ecal-fraction-min` (EM script) and `--hcal-fraction-min` (hadronic script) default to `0`. They keep only
+clusters whose ECAL (HCAL) energy is at least that fraction of the cluster's total energy. Pandora applies each
+table to every cluster of its branch, whatever its composition, so a cut trains the factor on a subset and
+miscalibrates the rest. In MAIA single-pion samples, `--hcal-fraction-min 0.1` removed 13% of pions (mostly
+those stopping in the ECAL); those pions then came out 15-27% low, while training without the cut cost no
+resolution. Use no hadronic fraction cut unless the table will only be applied to the selected population. For
+photons, `--ecal-fraction-min 0.7` removes about 0.1% of events and makes no difference. Independently of the
+cut, the hadronic script always drops clusters with no HCAL energy.
+
+### Energy axis and binning
+
+Each table cell holds the median of `E_true / E_measured` over the training clusters in that (theta, measured
+energy) cell, or `1` if the cell has fewer than `--min-bin-count` (default 20) clusters. The energy axis is the
+measured energy (the only option): it is what Pandora knows at run time. At run time LCContent uses factor 1 for
+an energy below the first edge or a theta outside the table, and the last energy bin for an energy at or above
+the last edge; `CalibrationTable.lookup` does the same.
+
+Binning in measured energy makes the factor depend on the training sample's energy spectrum. The clusters in one
+measured-energy bin come from a range of true energies, weighted by how many particles the sample has at each.
+Where that number changes abruptly, the factors are biased: a sample made from a 1-5000 GeV and a 1-100 GeV
+production gave factors 3-8% too small in the measured-energy bins just above 100 GeV, because they were filled
+mostly by sub-100 GeV particles that fluctuated upward. Train on a single sample with a smooth spectrum, e.g.
+uniform in log(E) over the whole table range (the MAIA particle gun `pgun_edm4hep.py` has `--log-momentum`).
+Expect residual biases of a few percent at the lowest energies and in the bins next to the sample's limits.
+Bins equally spaced in log(E) (e.g. 4 per decade) give similar statistics per bin for such a sample.
+
+### Theta
+
+The scripts bin theta of the truth particle. At run time, LCContent takes theta from the direction of a
+straight-line fit to the cluster's hits (or its initial direction if the fit fails), which is not written to the
+output. The two agree to a fraction of a degree for most clusters, but where the factors change quickly with
+theta (see below) a small difference moves a cluster into a neighboring cell.
+
+`--fold-theta` bins `theta' = min(theta, pi - theta)`, combining the two halves of a forward-backward symmetric
+detector and doubling the statistics per cell. `--theta-bins` then covers `0..pi/2` and must end at `pi/2`
+(`1.5708`). The written table is mirrored to `0..pi` (`metadata.theta_folded = true`, with the folded edges in
+`metadata.folded_theta_edges`), so LCContent and the validation scripts use it unchanged.
+
+Bins used for MAIA (folded; one bin in the endcap region without the solenoid, two in the transition region region, then steps of about 0.4 rad lengths):
+
+```text
+deg: 10, 33.03, 35.85, 38.83, 41.91, 45.70, 50.42, 56.61, 65.63, 90
+--fold-theta --theta-bins 0.1745,0.5765,0.6257,0.6777,0.7315,0.7976,0.8800,0.9880,1.1455,1.5708
+```
+
+The calibration corrects the median only. The event-by-event spread from where the shower starts in the solenoid
+remains, so the barrel photon resolution stays well above that of the endcap.
+
 The current hadronic script uses one ECAL-to-HAD value for both barrel and endcap, so the barrel and endcap values in steering should be identical for this workflow. If they are changed independently later, the calibration script or sample splitting should be updated before producing new hadronic payloads.
 
 ## End-To-End Calibration Workflow
@@ -371,7 +439,49 @@ python3 scripts/validate_theta_energy_calibration.py \
 
 The validation scripts write quick-look maps and theta profiles to `calib/plots`.
 
-### 4. Build Steering Payloads (v2.11 only)
+Accepted table combinations: `--ecal-calibration` alone (EM closure on `--ecal-inputs`), `--hadronic-calibration`
+alone (hadronic closure on `--hcal-inputs`), both together (each on its own inputs), or the legacy
+`--ecal-calibration` + `--hcal-calibration` pair (ECAL, HCAL and total closure). Validate on events not used in
+training, e.g. a quarter of the jobs set aside.
+
+The validation also runs a linearity test: the median of `E / E_true` per true-energy bin
+(`--linearity-energy-bins`, default `0,50,100,200,500,1000,2000,3000,4000,5000`), before the table (flat
+constants only) and after it, for all theta and per folded theta group. The error on each median is
+`1.2533 * sigma / sqrt(n)` with sigma half the 16-84% width. The results are printed, stored under `linearity` in
+the summary JSON, and plotted as `calib/plots/<branch>_linearity.png`.
+
+### 4. Resolution
+
+`scripts/resolution_theta_energy_calibration.py` applies one table to a validation sample the same way the
+validation does (highest-energy cluster, measured energy from the subdetector sums and the flat constants in the
+table's metadata, factor at the truth theta) and computes, per true-energy bin, the response
+`r = (E_reco - E_true) / E_true`:
+
+- the width sigma68 = half the 15.9-84.1% interval of r (the standard deviation for a Gaussian), with its
+  statistical error from `--bootstrap` resamples (default 500);
+- the median of r, with a bootstrap error;
+- the same quantities with the flat constants only.
+
+Bins with fewer than `--min-events` events (default 150) are skipped. sigma68 is fitted with
+`sigma/E = sqrt(a^2/E + b^2/E^2 + c^2)` (stochastic term a, noise term b in GeV, constant term c). The noise
+term is always fitted, so the result shows whether the data need it; when a term sits at 0 the parabolic errors
+are unreliable, so MINOS errors are reported too.
+
+```bash
+python3 scripts/resolution_theta_energy_calibration.py \
+  --inputs <validation reco files> \
+  --calibration calib/hadronic_theta_energy_calib.json \
+  --pdg-ids 211 --label pion \
+  --energy-bins 1,1.7783,3.1623,5.6234,10,17.7828,31.6228,56.2341,100,177.828,316.228,562.341,1000,1778.28,3162.28,5000 \
+  --output-dir calib/resolution_pion
+```
+
+Use `--pdg-ids 22 --label photon` with the EM table. The output directory gets `<label>_resolution.png` (and
+`.root`: sigma68 with the fits, and the median response), `resolution_summary.json`, and `records.json`, the
+per-event inputs. `--records <dir>/records.json` re-uses them instead of reading the files again, e.g. to apply
+another table or binning.
+
+### 5. Build Steering Payloads (v2.11 only)
 
 Skip this step for v3+: k4GaudiPandora reads the table JSON files directly.
 
@@ -566,3 +676,9 @@ energy,sStart,sDisc,theta,label
 
 7. v3+: `The Pandora settings XML has no ProximityBasedMerging algorithm ...`
    MAIAConfig stops when a hadronic table is given and the Pandora settings XML lacks `ProximityBasedMerging` or `ConeBasedMerging` (e.g. a perfect-clustering XML). Remove those names from `_TRACK_COMPARISON_ALGORITHMS` in `MAIAConfig/Common/pandora_settings.py`, or add the algorithms to the XML.
+
+8. Pandora's corrected energy does not match the table factor times the trained energy
+   Check the constants in the actual job (e.g. print the `DDPandoraPFANewAlgorithm` properties with an extra options file passed to `k4run`): the flat constants must equal the table's `metadata`, `MaxClusterEnergyToApplySoftComp` must be `0`, and `MinCleanHitEnergy` must be above any hit energy (see [Calibration Inputs And Conventions](#calibration-inputs-and-conventions)).
+
+9. Too many cells at factor 1 at low energy
+   Few particles reach the lowest measured-energy bins (and some low-energy particles make no cluster). Merge the lowest energy bins or add statistics there.
