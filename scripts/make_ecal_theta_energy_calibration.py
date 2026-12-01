@@ -9,6 +9,9 @@ import time
 from calibration_lib import (
     add_common_args,
     build_table_from_ratios,
+    check_folded_theta_edges,
+    fold_theta,
+    mirror_folded_table,
     find_bin,
     find_single_primary,
     flatten_index,
@@ -65,6 +68,8 @@ def main() -> int:
     args = parser.parse_args()
 
     theta_edges = parse_float_list(args.theta_bins)
+    if args.fold_theta:
+        theta_edges = check_folded_theta_edges(theta_edges)
     energy_edges = parse_float_list(args.energy_bins)
     pdg_ids = parse_int_list(args.pdg_ids)
     files, input_format = resolve_input_files(args.inputs, args.input_format, args.file_glob, args.recursive)
@@ -136,7 +141,7 @@ def main() -> int:
 
         ratio = truth_e / ecal_measured
         energy_axis_value = ecal_measured
-        i_theta = find_bin(theta_edges, theta)
+        i_theta = find_bin(theta_edges, fold_theta(theta) if args.fold_theta else theta)
         i_energy = find_bin(energy_edges, energy_axis_value)
         if i_theta < 0 or i_energy < 0:
             continue
@@ -174,6 +179,8 @@ def main() -> int:
             "runtime_sec": round(time.time() - t0, 3),
         },
     )
+    if args.fold_theta:
+        table = mirror_folded_table(table)
     save_table_json(table, args.output)
     print(f"Wrote ECAL calibration table: {args.output}")
     print(f"Events total/used: {events_total}/{events_used}")

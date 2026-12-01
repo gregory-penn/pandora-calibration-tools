@@ -587,6 +587,50 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
         default=0.1,
         help="Trim fraction on each side when estimator=trimmed_mean.",
     )
+    parser.add_argument(
+        "--fold-theta",
+        action="store_true",
+        help="Bin theta' = min(theta, pi - theta), combining the two halves of the detector. --theta-bins then "
+        "covers 0..pi/2 and must end at pi/2. The written table is mirrored to 0..pi, so LCContent and the "
+        "validation scripts use it unchanged.",
+    )
+
+
+def check_folded_theta_edges(theta_edges: List[float]) -> List[float]:
+    """Return folded theta edges with the last one set exactly to pi/2; raise if they do not end at pi/2."""
+    if abs(theta_edges[-1] - 0.5 * math.pi) > 1e-4:
+        raise ValueError(f"With --fold-theta the theta bins must end at pi/2 (1.5708), not {theta_edges[-1]}")
+    return list(theta_edges[:-1]) + [0.5 * math.pi]
+
+
+def fold_theta(theta: float) -> float:
+    """Polar angle folded about 90 deg: min(theta, pi - theta), in 0..pi/2."""
+    return min(theta, math.pi - theta)
+
+
+def mirror_folded_table(table: CalibrationTable) -> CalibrationTable:
+    """
+    Expand a table binned in the folded angle min(theta, pi - theta) (edges from 0..pi/2) to 0..pi: the rows for
+    theta > pi/2 are the folded rows in reverse order, so a lookup with the unfolded theta gives the folded factor.
+    Mirrored cells keep the counts of the combined (folded) cell.
+    """
+    edges = list(table.theta_edges)
+    if abs(edges[-1] - 0.5 * math.pi) > 1e-6:
+        raise ValueError("folded theta edges must end at pi/2")
+    n_energy = len(table.energy_edges) - 1
+    n_theta = len(edges) - 1
+    scales = [table.scales[i * n_energy:(i + 1) * n_energy] for i in range(n_theta)]
+    counts = [table.counts[i * n_energy:(i + 1) * n_energy] for i in range(n_theta)]
+    mirrored = CalibrationTable(
+        domain=table.domain,
+        theta_edges=edges + [math.pi - e for e in reversed(edges[:-1])],
+        energy_edges=list(table.energy_edges),
+        scales=[x for row in scales + scales[::-1] for x in row],
+        counts=[x for row in counts + counts[::-1] for x in row],
+        metadata={**table.metadata, "theta_folded": True, "folded_theta_edges": edges},
+    )
+    mirrored.validate()
+    return mirrored
 
 
 def build_table_from_ratios(
