@@ -9,6 +9,7 @@ import glob
 import json
 import math
 import os
+import re
 from typing import Iterable, List, Sequence, Tuple
 
 
@@ -355,7 +356,9 @@ def iter_events(files: Sequence[str], input_format: str, collection_names: Seque
     """
     Yield the events of all files in order: LCIO LCEvent objects or podio Frame objects.
     Use get_collection / require_collection to read collections from either kind.
-    collection_names limits which collections are read; it is only used for LCIO.
+    collection_names limits which collections are read. For EDM4hep, only names present in the
+    first event are requested (podio fails on unknown names), and all collections are read if
+    the installed podio does not support selecting them.
     """
     if not files:
         return
@@ -373,9 +376,44 @@ def iter_events(files: Sequence[str], input_format: str, collection_names: Seque
             from podio.root_io import Reader  # type: ignore
         except ImportError as exc:
             raise RuntimeError("podio is required for EDM4hep input but is not available in this environment") from exc
-        yield from Reader(list(files)).get("events")
+        # One reader per file. A single podio reader over several files sets itself up from the first file's
+        # collections and crashes (segmentation fault in podio::ROOTReader::readEntry) when later files hold a
+        # different set, e.g. files written with and without MAIAConfig --dropHits.
+        for fname in files:
+            yield from _iter_edm4hep_file(Reader, fname, [n for n in collection_names if n])
     else:
         raise ValueError(f"Unknown input format: {input_format}")
+
+
+def _iter_edm4hep_file(Reader, fname: str, collection_names: List[str]):
+    """
+    Yield the events of one EDM4hep file, reading only the requested collections that the file contains.
+
+    podio raises "<name> is not available from Frame" for a requested collection the file lacks; that name is
+    removed and the request repeated. Events are read by index, so reading entry 0 for this check does not
+    shift the iteration (iterating after an indexed read would start at entry 1).
+    """
+    reader = Reader([fname])
+    names = list(collection_names)
+    while True:
+        try:
+            events = reader.get("events", coll_names=names) if names else reader.get("events")
+        except TypeError:  # podio without collection selection: read everything
+            events, names = reader.get("events"), []
+        n_events = len(events)
+        if n_events == 0:
+            return
+        try:
+            first = events[0]
+            break
+        except Exception as exc:
+            match = re.search(r"(\S+) is not available from Frame", str(exc))
+            if not match or match.group(1) not in names:
+                raise
+            names.remove(match.group(1))
+    yield first
+    for i in range(1, n_events):
+        yield events[i]
 
 
 def get_collection(event, name: str):
