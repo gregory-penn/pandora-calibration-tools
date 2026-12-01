@@ -114,8 +114,15 @@ class CalibrationTable:
             raise ValueError(f"counts size {len(self.counts)} does not match expected {expected}")
 
     def lookup(self, theta: float, energy: float) -> float:
+        """
+        Return the scale factor as LCContent's ThetaEnergyTable::GetCorrection does: 1 for theta outside
+        the table or energy below the first edge; the last energy bin for energy at or above the last edge.
+        """
         i_theta = find_bin(self.theta_edges, theta)
-        i_energy = find_bin(self.energy_edges, energy)
+        if energy >= self.energy_edges[-1]:
+            i_energy = len(self.energy_edges) - 2
+        else:
+            i_energy = find_bin(self.energy_edges, energy)
         if i_theta < 0 or i_energy < 0:
             return 1.0
         n_energy = len(self.energy_edges) - 1
